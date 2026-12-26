@@ -261,6 +261,7 @@ class DB:
 
     def store_upload(self, path, mid, upload, did, partnum, chunk_size):
         with self._transaction():
+            self._drop_upload(mid, partnum)
             self._run("insert into uploads (filename, media_id, upid, did, partnum, chunk_size)"
                       " values (?, ?, ?, ?, ?, ?)",
                       (path, mid, upload.id, did, partnum, chunk_size))
@@ -273,7 +274,12 @@ class DB:
                    mid, part, partnum)
 
     def completed_upload(self, mid, partnum):
-        self._exec("delete from uploads where media_id = ? and partnum = ?", mid, partnum)
+        with self._transaction():
+            self._drop_upload(mid, partnum)
+
+    def _drop_upload(self, mid, partnum):
+        for table in ("upload_parts", "uploads"):
+            self._run(f"delete from {table} where media_id = ? and partnum = ?", (mid, partnum))
 
     def list_partial_uploads(self):
         """Unfinished uploads grouped by medium, least remaining work first."""

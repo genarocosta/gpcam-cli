@@ -3,21 +3,51 @@
 import hashlib
 import os
 from collections import Counter, defaultdict
+from datetime import datetime, timedelta, timezone
 
 from . import api, exif
-from .api import Uploader
+from .api import Uploader, refused, temporary, upload_gone
 from .backup import extract_media
 from .db import EXIF, GPMF
 from .files import JPG, find_files, parse_and_group
 from .meta import extract_gpmd_stream, find_gpmd_stream
-from .util import pooled
+from .util import pooled, retry
+
+RETRIES = 8  # about 8 minutes in total
+
+
+class UploadError(Exception):
+    """What couldn't be done with which file.  The cause is the original error."""
+
+    @property
+    def fatal(self):
+        """Whether every other file would fail too, because the user isn't authenticated."""
+        e = self.__cause__
+        return isinstance(e, api.APIError) and (e.code == 401 or "/oauth2/" in e.request)
+
+
+def _step(app, path, what, fn, when=temporary):
+    """Call fn, retrying while `when` allows it."""
+    def attempt(n):
+        if n:
+            app.log.info(f"{path}: trying again to {what}, attempt {n} of {RETRIES}")
+        return fn()
+
+    try:
+        return retry(attempt, RETRIES, when)
+    except Exception as e:
+        raise UploadError(f"{path}: couldn't {what}: {type(e).__name__}: {e}") from e
+
+
+def _ask(fn):
+    return retry(lambda n: fn(), RETRIES, temporary)
 
 
 def create_uploads(app, paths, dry_run=False):
     """Create an upload for each recording found in paths (files or directories).
 
     Recordings that are repeated in paths or already in the cloud are skipped.  A dry run only
-    shows what would happen.
+    shows what would happen.  Returns the errors of those that failed, which aren't queued.
     """
     found = set()
     for p in paths:
@@ -42,15 +72,28 @@ def create_uploads(app, paths, dry_run=False):
             print(f"Would upload {_describe(group)}")
         print(f"{len(good)} to upload ({_size(good) / 1e9:.2f} GB), {len(skipped)} skipped, "
               f"{len(bad)} ignored, {len(found) - len(candidates)} files already queued")
-        return
+        return []
+
+    errors = []
 
     def upload(group):
         files = [f.path for f in group]
         photo = group[0].codec == JPG
-        mid = create_multipart(app, "Photo" if photo else "Video", files)
-        app.db.insert_metablob(mid, EXIF if photo else GPMF, _metadata(photo, files))
+        try:
+            mid = create_multipart(app, "Photo" if photo else "Video", files)
+        except UploadError as e:
+            if e.fatal:
+                raise
+            app.log.error(str(e))
+            errors.append(e)
+            return
+        try:
+            app.db.insert_metablob(mid, EXIF if photo else GPMF, _metadata(photo, files))
+        except OSError as e:  # sync can get it from the cloud later
+            app.log.error(f"{files[0]}: couldn't read its metadata: {e}")
 
     pooled(app.opts.upload_concurrency, upload, good)
+    return errors
 
 
 def _size(groups):
@@ -94,13 +137,13 @@ def _skip_in_cloud(app, groups):
     if not groups:
         return [], []
     app.log.info("Checking what is already in the cloud")
-    media = {m.id: m for m in app.api.list_while() + app.api.not_ready()
+    media = {m.id: m for m in _ask(app.api.list_while) + _ask(app.api.not_ready)
              if m.ready_to_view != "failure"}
     names = {m.id: m.filename for m in app.db.load_media()}
 
     def name(m):
         # Listings don't include names.
-        found = m.filename or names.get(m.id) or app.api.medium(m.id).get("filename")
+        found = m.filename or names.get(m.id) or _ask(lambda: app.api.medium(m.id)).get("filename")
         return (found or "").upper()
 
     by_name = defaultdict(list)
@@ -112,11 +155,14 @@ def _skip_in_cloud(app, groups):
         for m in by_name[group[0].name.upper()]:
             if m.file_size == size:
                 return f"already in the cloud as {m.id}"
+            if _is_abandoned(app, m):
+                app.log.info(f"Ignoring {m.id}, an upload of {group[0].name} that never finished")
+                continue
             if m.ready_to_view != "ready":
                 # There may be nothing to compare with yet, so leave it for another time.
                 return (f"{m.id} has the same name and is still {m.ready_to_view} in the cloud; "
-                        "try again when it's done, or see the cleanup command")
-            if _cloud_size(app, m.id) == size:
+                        "try again when it's done")
+            if _ask(lambda: _cloud_size(app, m.id)) == size:
                 return f"already in the cloud as {m.id}"
             app.log.info(f"{group[0].path} has the same name as {m.id}, but a different size")
         return None
@@ -133,6 +179,20 @@ def _cloud_size(app, mid):
     return sum(api.content_length(head) for _, head, _ in sources)
 
 
+def _is_abandoned(app, m):
+    """Whether a medium never got its files, and nothing seems to be sending them."""
+    # Files only show up when complete, so give time to uploads from other devices.
+    old = datetime.now(timezone.utc) - m.created_at > timedelta(days=7)
+    if not (m.ready_to_view == "registered" or m.ready_to_view == "uploading" and old):
+        return False
+    try:
+        return _ask(lambda: _cloud_size(app, m.id)) == 0
+    except api.APIError as e:
+        if e.code in (403, 404):  # what S3 says of files that don't exist
+            return True
+        raise
+
+
 def _metadata(photo, files):
     if photo:
         with open(files[0], "rb") as f:
@@ -147,22 +207,39 @@ def _metadata(photo, files):
 def create_multipart(app, medium_type, paths):
     """Create one medium made of all the given files, in order.  Returns its id."""
     up = Uploader(app.api, paths[0], app.opts.chunk_size)
-    mid = up.create_medium(medium_type)
-    did = up.create_source(len(paths))
+    # Trying again after an unclear failure could create two of these.
+    mid = _step(app, paths[0], "create it in the cloud", lambda: up.create_medium(medium_type),
+                refused)
 
     def create(item):
         n, path = item
-        upload = up.create_upload(did, n, os.path.getsize(path))
+        size = os.path.getsize(path)
+        upload = _step(app, path, "create its upload", lambda: up.create_upload(did, n, size))
         app.log.info(f"Creating part {path} as {mid} part {n}: did={did}, upid={upload.id}")
         app.db.store_upload(path, mid, upload, did, n, up.chunk_size)
 
-    pooled(app.opts.upload_concurrency, create, enumerate(paths, 1))
+    try:
+        did = _step(app, paths[0], "create its source", lambda: up.create_source(len(paths)),
+                    refused)
+        pooled(app.opts.upload_concurrency, create, enumerate(paths, 1))
+    except Exception:
+        # Don't leave behind something that will never be uploaded.
+        for n in range(1, len(paths) + 1):
+            app.db.completed_upload(mid, n)
+        try:
+            app.api.delete(mid)
+        except Exception as e:
+            app.log.error(f"Couldn't remove {mid}, which is empty: {e}")
+        raise
     app.log.info("Multipart upload created.  Use the 'upload' command to complete the upload.")
     return mid
 
 
 def resume_uploads(app):
-    """Upload every chunk still missing."""
+    """Upload every chunk still missing.
+
+    A recording that fails doesn't stop the others, and stays queued.  Returns the errors.
+    """
     def nchunks(us):
         return sum(len(u.parts) for u in us)
 
@@ -173,31 +250,98 @@ def resume_uploads(app):
     everything = [u for g in groups for u in g]
     app.log.info(f"Have {len(groups)} media items to upload in {len(everything)} parts with a "
                  f"total of {nchunks(everything)} chunks ({mb(everything)} MB)")
-    for group in groups:
-        first = group[0]
-        app.log.info(f"Uploading {first.medium_id} in {nchunks(group)} chunks ({mb(group)} MB)")
-        for u in group:
-            _upload_file(app, u)
-        app.log.info(f"Finished uploading {first.medium_id}")
-        Uploader(app.api, first.filename, first.chunk_size,
-                 first.medium_id).mark_available(first.did)
+    while True:
+        failed, errors = [], []
+        for group in groups:
+            mid = group[0].medium_id
+            app.log.info(f"Uploading {mid} in {nchunks(group)} chunks ({mb(group)} MB)")
+            try:
+                _upload_group(app, group)
+                app.log.info(f"Finished uploading {mid}")
+            except UploadError as e:
+                if e.fatal:
+                    raise
+                app.log.error(f"{e}.  It stays queued")
+                failed.append(group)
+                errors.append(e)
+        # Whatever was wrong may be over, unless it's been the same for all of them.
+        if not failed or len(failed) == len(groups):
+            return errors
+        app.log.info(f"Trying the {len(failed)} media items that failed again")
+        groups = failed
+
+
+def _upload_group(app, group):
+    for u in group:
+        _upload_file(app, u)
+    first = group[0]
+    up = Uploader(app.api, first.filename, first.chunk_size, first.medium_id)
+    _step(app, first.filename, "mark it as uploaded", lambda: up.mark_available(first.did))
+    # Only now, or a failure above would be forgotten.
+    for u in group:
+        app.db.completed_upload(u.medium_id, u.partnum)
 
 
 def _upload_file(app, u):
-    size = os.path.getsize(u.filename)
+    size = _step(app, u.filename, "read it", lambda: os.path.getsize(u.filename))
     up = Uploader(app.api, u.filename, u.chunk_size, u.medium_id)
-    upload = up.get_upload(u.upid, u.did, u.partnum, size)
-    # Last chunk first.
-    todo = sorted((p for p in upload.parts if p.part in u.parts), key=lambda p: -p.part)
-    app.log.info(f"Uploading {u.filename} ({size} bytes) as {u.medium_id}:{u.partnum}: "
-                 f"did={u.did}, upid={u.upid}, parts={len(todo)}")
+    for renewed in (False, True):
+        try:
+            _send_chunks(app, up, u, size)
+            _step(app, u.filename, "complete its upload",
+                  lambda: up.complete_upload(u.upid, u.did, u.partnum, size))
+            return
+        except UploadError as e:
+            if not upload_gone(e.__cause__):
+                raise
+            # It was completed if we were interrupted, or the answer was lost, right after that.
+            if _step(app, u.filename, "check if it arrived", lambda: _arrived(app, u, size)):
+                app.log.info(f"{u.filename} had already arrived")
+                return
+            if renewed:
+                raise
+        app.log.info(f"The upload of {u.filename} expired: starting it over")
+        new = _step(app, u.filename, "create its upload again",
+                    lambda: up.create_upload(u.did, u.partnum, size))
+        app.db.store_upload(u.filename, u.medium_id, new, u.did, u.partnum, u.chunk_size)
+        u.upid, u.parts = new.id, [p.part for p in new.parts]
 
+
+def _arrived(app, u, size):
+    """Whether the cloud has the whole file."""
+    try:
+        files = app.api.retrieve(u.medium_id)["_embedded"]["files"]
+        return any(f.get("item_number") == u.partnum and api.content_length(f["head"]) == size
+                   for f in files)
+    except api.APIError as e:
+        if e.code in (403, 404):  # what S3 says of files that don't exist
+            return False
+        raise
+
+
+def _send_chunks(app, up, u, size):
     def chunk(part):
         app.log.debug(f"Uploading part {part.part} of {u.filename}")
         up.upload_chunk(u.filename, part, app.log)
         app.db.completed_upload_part(u.medium_id, part.part, u.partnum)
+        u.parts.remove(part.part)
         app.log.debug(f"Finished part {part.part} of {u.filename}")
 
-    pooled(app.opts.upload_concurrency, chunk, todo)
-    up.complete_upload(u.upid, u.did, u.partnum, size)
-    app.db.completed_upload(u.medium_id, u.partnum)
+    while u.parts:
+        upload = _step(app, u.filename, "get its upload addresses",
+                       lambda: up.get_upload(u.upid, u.did, u.partnum, size))
+        # Last chunk first.
+        todo = sorted((p for p in upload.parts if p.part in u.parts), key=lambda p: -p.part)
+        if len(todo) != len(u.parts):
+            raise UploadError(f"{u.filename}: GoPro didn't give addresses for all of its chunks. "
+                              "Did the file change?")
+        app.log.info(f"Uploading {u.filename} ({size} bytes) as {u.medium_id}:{u.partnum}: "
+                     f"did={u.did}, upid={u.upid}, parts={len(todo)}")
+        try:
+            pooled(app.opts.upload_concurrency, chunk, todo)
+        except Exception as e:
+            # The addresses expire, so get new ones for as long as that helps.
+            if getattr(e, "code", None) == 403 and len(u.parts) < len(todo):
+                continue
+            raise UploadError(f"{u.filename}: couldn't send its content: "
+                              f"{type(e).__name__}: {e}") from e

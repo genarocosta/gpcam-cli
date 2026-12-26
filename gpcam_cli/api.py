@@ -1,15 +1,19 @@
 """Client for the GoPro cloud API.  Port of the Haskell `gopro-plus` package."""
 
+import io
 import json
 import math
 import os
 import random
+import re
 import shutil
+import urllib.error
 import urllib.request
 from collections import namedtuple
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from urllib.parse import quote, urlencode
+from http.client import HTTPException
+from urllib.parse import quote, urlencode, urlsplit
 
 from . import __version__
 from .util import iso_time, parse_time, retry
@@ -61,9 +65,57 @@ class Medium:
                                "created_at": iso_time(self.created_at)}
 
 
+class APIError(urllib.error.HTTPError):
+    """An HTTP error that says what was asked and answered, without addresses that give access."""
+
+    def __init__(self, method, e):
+        super().__init__(e.url, e.code, e.msg, e.headers, io.BytesIO())
+        url = urlsplit(e.url)
+        self.request = f"{method} {url.path if e.url.startswith(API) else url.netloc}"
+        try:
+            self.error_code, self.answer = _explain(e.read())
+        except (OSError, HTTPException):
+            self.error_code, self.answer = None, ""
+
+    def __str__(self):
+        return f"{self.request}: {self.code} {self.msg}" + (f" ({self.answer})" if self.answer else "")
+
+
+def _explain(body):
+    """(code, description) in an error from GoPro (JSON) or S3 (XML).  The rest may be private."""
+    text = body.decode(errors="replace")
+    try:
+        first = json.loads(text)["_errors"][0]
+        return first.get("code"), str(first.get("description", ""))[:300]
+    except (ValueError, LookupError, TypeError, AttributeError):
+        code = re.search(r"<Code>([^<]*)</Code>", text)
+        return (code[1], code[1]) if code else (None, "")
+
+
+def temporary(e):
+    """Whether the same request may work later."""
+    if isinstance(e, urllib.error.HTTPError):
+        return (e.code in (408, 425, 429) or e.code >= 500
+                or getattr(e, "error_code", None) == "RequestTimeout")  # S3 says 400
+    return isinstance(e, (urllib.error.URLError, TimeoutError, ConnectionError, HTTPException))
+
+
+def refused(e):
+    """Whether a request had no effect and may work later, so that it's safe to create things."""
+    return isinstance(e, urllib.error.HTTPError) and e.code in (429, 503)
+
+
+def upload_gone(e):
+    """Whether GoPro no longer has an upload in progress: it was completed or it expired."""
+    return isinstance(e, APIError) and (e.code, e.error_code) in ((422, 6105), (404, "NoSuchUpload"))
+
+
 def _open(method, url, body=None, headers=None):
     req = urllib.request.Request(url, data=body, method=method, headers=headers or {})
-    return urllib.request.urlopen(req, timeout=TIMEOUT)
+    try:
+        return urllib.request.urlopen(req, timeout=TIMEOUT)
+    except urllib.error.HTTPError as e:
+        raise APIError(method, e) from None
 
 
 def _token_request(client, **fields):
@@ -132,8 +184,13 @@ class Client:
             page += 1
 
     def not_ready(self):
-        j = self._json("GET", f"{API}/media/filters/not-ready?page=1&per_page=200")
-        return [Medium.from_json(m) for m in j["_embedded"]["media"]]
+        found, page, new = {}, 1, True
+        while new:
+            j = self._json("GET", f"{API}/media/filters/not-ready?page={page}&per_page=200")
+            new = [m for m in j["_embedded"]["media"] if m["id"] not in found]
+            found.update((m["id"], Medium.from_json(m)) for m in new)
+            page += 1
+        return list(found.values())
 
     def medium(self, mid):
         """The raw JSON record of a medium."""
@@ -213,7 +270,7 @@ class Uploader:
             headers = HEADERS | {"Content-Type": "application/octet-stream"}
             _open("PUT", part.url, data, headers).close()
 
-        retry(attempt, 9)
+        retry(attempt, 9, temporary)
 
     def complete_upload(self, upid, did, part, size):
         self.client._call("PUT", f"{API}/user-uploads/{quote(did)}", {

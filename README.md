@@ -87,6 +87,10 @@ at the end of the command.
 - Only files named by a camera (such as `GX010001.MP4`) and JPG photos are uploaded.
 - `gpcam upload` also resumes interrupted uploads. To resume without looking for new files, use
   `gpcam upload --resume`.
+- Temporary errors are tried again for some minutes. A recording that keeps failing doesn't stop the
+  others: it stays queued, and is listed with the reason at the end. Run the command again to retry.
+- `gpcam cleanup` empties the queue and deletes from the cloud everything that's still uploading.
+  Don't use it to fix a failed upload.
 
 ### Web interface
 

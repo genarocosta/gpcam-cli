@@ -7,13 +7,13 @@ from datetime import datetime, timezone
 BACKOFF = 2.0  # seconds; doubles after every failed attempt
 
 
-def retry(fn, retries):
-    """Call fn(attempt), retrying any failure with exponential backoff."""
+def retry(fn, retries, when=lambda e: True):
+    """Call fn(attempt), retrying failures that satisfy `when` with exponential backoff."""
     for n in range(retries + 1):
         try:
             return fn(n)
-        except Exception:
-            if n == retries:
+        except Exception as e:
+            if n == retries or not when(e):
                 raise
             time.sleep(BACKOFF * 2**n)
 

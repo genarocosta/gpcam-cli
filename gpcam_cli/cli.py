@@ -201,7 +201,7 @@ def make_parser(defaults):
     command("sync", "Sync recent data from GoPro Plus", lambda app, a: sync.full_sync(app))
     command("refresh", "Refresh individual media", lambda app, a: sync.refresh(app, a.mids), mids)
     command("createupload", "Create an upload",
-            _create_upload, uploads, dry_run)
+            lambda app, a: _report(_create_upload(app, a)), uploads, dry_run)
     command("upload", "Create uploads for new files, then run all uploads", _upload,
             uploads, dry_run,
             ("--resume", {"action": "store_true",
@@ -248,16 +248,24 @@ def _create_upload(app, args):
     files = args.files or [app.opts.video_dir]
     if files == [None]:
         raise ValueError("nothing to upload: name some files, or set videoDir in the config file")
-    upload.create_uploads(app, files, args.dry_run)
+    return upload.create_uploads(app, files, args.dry_run)
+
+
+def _report(errors):
+    if errors:
+        raise RuntimeError("\n  ".join(
+            [f"{len(errors)} failed. Run the same command to try again:", *map(str, errors)]))
 
 
 def _upload(app, args):
+    errors = []
     if args.resume and (args.files or args.dry_run):
         raise ValueError("--resume can't be used with files or --dry-run")
     if not args.resume and (args.files or args.dry_run or app.opts.video_dir):
-        _create_upload(app, args)
+        errors += _create_upload(app, args)
     if not args.dry_run:
-        upload.resume_uploads(app)
+        errors += upload.resume_uploads(app)
+    _report(errors)
 
 
 def _backup(app, extract):

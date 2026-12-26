@@ -15,6 +15,7 @@ import types
 import unittest
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
@@ -24,6 +25,7 @@ from gpcam_cli.api import AuthInfo
 from gpcam_cli.app import App, Options
 from gpcam_cli.cli import main
 from gpcam_cli.db import EXIF, GPMF, NO_METADATA
+from gpcam_cli.util import iso_time
 
 from . import samples
 from .test_db import fresh_db
@@ -73,7 +75,13 @@ class FakeGoPro(BaseHTTPRequestHandler):
             size = 2  # ignore per_page to exercise paging
             return self.reply({"_embedded": {"media": s.media[n * size:(n + 1) * size]}})
         if route == ("GET", "media", "filters", "not-ready"):
-            return self.reply({"_embedded": {"media": s.not_ready}})
+            n = int(q["page"][0]) - 1
+            return self.reply({"_embedded": {"media": s.not_ready[n * 200:(n + 1) * 200]}})
+        for problem in s.problems:
+            if problem[:2] == (self.command, url.path) and problem[2]:
+                status, body = problem[2].pop(0)
+                if status:
+                    return self.reply(body, status)
         if route == ("DELETE", "media"):
             s.deleted += q["ids"]
             return self.reply({"_embedded": {"errors": []}})
@@ -164,6 +172,7 @@ class EndToEnd(unittest.TestCase):
 
         self.gopro = s = self.serve(ThreadingHTTPServer(("127.0.0.1", 0), FakeGoPro))
         s.requests, s.uploaded, s.failures, s.deleted, s.not_ready = [], {}, [], [], []
+        s.problems = []  # (method, path, [(status, body) of each answer; status 0 is normal])
         s.tokens = 0
         base = f"http://127.0.0.1:{s.server_port}"
         for p in (mock.patch.object(api, "API", base),
@@ -300,7 +309,9 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(self.db.load_metablob("new1"), (GPMF, b"tele"))
         # Interrupted: the first chunk fails for good.
         self.gopro.failures = [1] * 1000
-        self.assertRaises(urllib.error.HTTPError, upload.resume_uploads, self.app)
+        error, = upload.resume_uploads(self.app)
+        self.assertRegex(str(error), r"GH0[12]0009.MP4: couldn't send its content: APIError: "
+                                     r"PUT /blob/\d-\d: 500 Internal Server Error$")
         self.gopro.failures = [1] * 2  # hiccups are retried
         upload.resume_uploads(self.app)
         up = self.gopro.uploaded
@@ -312,6 +323,108 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual([p for p, _ in done], ["/user-uploads/deriv1"] * 2
                          + ["/derivatives/deriv1", "/media/new1"])
         self.assertCountEqual([b["file_size"] for _, b in done[:2]], ["2560", "600"])
+
+    GONE = (422, {"_errors": [{"code": 6105, "description": "Unprocessable: upload ID invalid"}]})
+
+    def queue(self, *names):
+        """Queue uploads of different media, each called after its file."""
+        for i, name in enumerate(names):
+            path = self.write(name + ".MP4", bytes([i]) * 2500)
+            up = api.Upload("up1", [api.UploadPart(1000, n, "") for n in (1, 2, 3)])
+            self.db.store_upload(path, name, up, "d" + name, 1, 1000)
+
+    def queued(self):
+        return sorted((g[0].medium_id, g[0].upid, sorted(g[0].parts))
+                      for g in self.db.list_partial_uploads())
+
+    def test_upload_failures_dont_stop_the_rest(self):
+        self.queue("GX010001", "GX010002", "GX010003")
+        secret = {"_errors": [{"code": 1, "description": "bad size"}], "token": "secret"}
+        self.gopro.problems = [
+            ("PUT", "/user-uploads/dGX010001", [(400, secret)] * 9),
+            ("PUT", "/user-uploads/dGX010002", [(503, b"")] * 3),
+            ("PUT", "/media/GX010003", [(400, b"")])]  # works in the second round
+        error, = upload.resume_uploads(self.app)
+        self.assertRegex(str(error), r"/GX010001.MP4: couldn't complete its upload: APIError: PUT "
+                                     r"/user-uploads/dGX010001: 400 Bad Request \(bad size\)$")
+        self.assertEqual(self.queued(), [("GX010001", "up1", [])])
+        self.gopro.problems = []
+        self.assertEqual(upload.resume_uploads(self.app), [])
+        self.assertEqual(self.queued(), [])
+        # There's no point in going on when not authenticated.
+        self.queue("GX010004", "GX010005")
+        self.gopro.problems = [("GET", "/user-uploads/dGX010004", [(401, b"")])]
+        self.assertRaisesRegex(upload.UploadError, "401", upload.resume_uploads, self.app)
+        self.assertEqual(len(self.queued()), 2)
+
+    def test_upload_gone(self):
+        # Completed without us knowing: nothing left to do but to mark it.
+        self.queue("GX010001")
+        for n in (1, 2, 3):
+            self.db.completed_upload_part("GX010001", n, 1)
+        self.gopro.problems = [("PUT", "/user-uploads/dGX010001", [self.GONE] * 9)]
+        self.gopro.blobs["whole"] = bytes(2500)
+        self.gopro.downloads["GX010001"] = download("GX010001.MP4", files=["whole"])
+        self.assertEqual(upload.resume_uploads(self.app), [])
+        self.assertEqual(self.queued(), [])
+        self.assertEqual(self.gopro.requests[-1][:2], ("PUT", "/media/GX010001"))
+        self.assertEqual(self.gopro.uploaded, {})
+        # Expired: everything is sent again, once.
+        self.queue("GX010002")
+        self.db.completed_upload_part("GX010002", 3, 1)
+        self.gopro.downloads["GX010002"] = download("GX010002.MP4", files=["missing"])
+        self.gopro.problems = [("GET", "/user-uploads/dGX010002", [self.GONE])]
+        self.assertEqual(upload.resume_uploads(self.app), [])
+        self.assertEqual(sorted(self.gopro.uploaded), ["1-1", "1-2", "1-3"])
+        self.queue("GX010003")
+        self.gopro.downloads["GX010003"] = download("GX010003.MP4", files=["missing"])
+        self.gopro.problems = [("GET", "/user-uploads/dGX010003", [self.GONE, (0, ""), self.GONE])]
+        error, = upload.resume_uploads(self.app)
+        self.assertIn("get its upload addresses", str(error))
+        self.assertIn("upload ID invalid", str(error))
+        self.assertEqual(self.queued(), [("GX010003", "up1", [1, 2, 3])])
+
+    def test_upload_addresses_expire(self):
+        self.queue("GX010001")
+        send, calls = api.Uploader.upload_chunk, []
+
+        def expire(up, path, part, log):
+            calls.append(part.part)
+            if len(calls) == 2:
+                raise urllib.error.HTTPError("", 403, "Forbidden", {}, io.BytesIO())
+            send(up, path, part, log)
+
+        self.app.opts.upload_concurrency = 1
+        with mock.patch.object(api.Uploader, "upload_chunk", expire):
+            self.assertEqual(upload.resume_uploads(self.app), [])
+        self.assertCountEqual(calls, [3, 2, 2, 1])
+
+    def test_create_failures(self):
+        self.gopro.media = []
+        self.write("up/GOPR0001.JPG", samples.jpeg())
+        self.gopro.problems = [("POST", "/user-uploads", [(422, b"")])]
+        error, = upload.create_uploads(self.app, ["up"])
+        self.assertRegex(str(error), "GOPR0001.JPG: couldn't create its upload: .*422")
+        self.assertEqual((self.gopro.deleted, self.queued()), (["new1"], []))
+        # One that never started doesn't count as being in the cloud, even far down the list.
+        self.gopro.not_ready = [medium(f"x{i}", "Photo", f"GOPR{i:04}.JPG", ready_to_view="uploading")
+                                for i in range(1000, 1200)]
+        self.gopro.not_ready.append(
+            medium("old", "Photo", "GOPR0001.JPG", ready_to_view="registered"))
+        self.gopro.downloads["old"] = download("GOPR0001.JPG", files=["missing"])
+        self.assertEqual(upload.create_uploads(self.app, ["up"]), [])
+        self.assertEqual(self.db.list_queued_files(), ["up/GOPR0001.JPG"])
+        self.db.clear_uploads()
+        # Another device may be uploading it, unless it's been long.
+        now = iso_time(datetime.now(timezone.utc))
+        for created, queued in ((now, []), ("2021-11-27T00:00:00Z", ["up/GOPR0001.JPG"])):
+            self.gopro.not_ready[-1] |= {"ready_to_view": "uploading", "created_at": created}
+            upload.create_uploads(self.app, ["up"])
+            self.assertEqual(self.db.list_queued_files(), queued)
+        self.db.clear_uploads()
+        self.gopro.downloads["old"] = download("GOPR0001.JPG", files=["pic"])
+        upload.create_uploads(self.app, ["up"])
+        self.assertEqual(self.db.list_queued_files(), [])
 
     def test_upload_photo(self):
         path = self.write("GOPR0001.JPG", samples.jpeg())
@@ -492,8 +605,8 @@ class EndToEnd(unittest.TestCase):
             self.assertIn("already in the cloud as pic1", run("upload", "--dry-run"))
             self.assertIn("already in the cloud as pic1", run("createupload", "--dry-run"))
             self.assertRaises(SystemExit, run, "upload", "--resume", "up")
-            with (mock.patch.object(upload, "create_uploads") as create,
-                  mock.patch.object(upload, "resume_uploads") as resume):
+            with (mock.patch.object(upload, "create_uploads", return_value=[]) as create,
+                  mock.patch.object(upload, "resume_uploads", return_value=[]) as resume):
                 run("upload", "--resume")
                 self.assertEqual((create.call_count, resume.call_count), (0, 1))
                 run("upload")
@@ -503,6 +616,11 @@ class EndToEnd(unittest.TestCase):
                 self.assertEqual(resume.call_count, 3)
                 run("upload", "--dry-run")
                 self.assertEqual(resume.call_count, 3)
+                resume.return_value = [upload.UploadError("a.MP4: broken")]
+                with self.assertRaises(SystemExit) as e:
+                    run("upload")
+                self.assertIn("1 failed", str(e.exception))
+                self.assertIn("a.MP4: broken", str(e.exception))
             with contextlib.redirect_stdout(io.StringIO()):
                 main(["config"])
             self.assertTrue(os.path.exists("other.db"))
