@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=77", "Cython>=3.2"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gpcam-cli"
+dynamic = ["version"]
+description = "Unofficial tools for the GoPro cloud (Python port of dustin/gopro)"
+readme = "README.md"
+license-files = ["LICENSE", "THIRD_PARTY_LICENSES"]
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+aws = ["boto3"]
+postgres = ["psycopg[binary]>=3.1"]
+
+[project.scripts]
+gpcam = "gpcam_cli.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "gpcam_cli.__version__" }
+
+[tool.setuptools]
+packages = ["gpcam_cli"]
+package-data = { gpcam_cli = ["static/**"] }

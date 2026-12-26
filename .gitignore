@@ -1,0 +1,11 @@
+__pycache__/
+*.egg-info/
+.venv/
+.cache/
+*.db
+.gopro.toml*
+.gpcam.toml*
+*.db-*
+build/
+dist/
+*.so

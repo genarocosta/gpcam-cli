@@ -1,0 +1,26 @@
+# Copy to ~/.config/gpcam/config.toml, or to .gpcam.toml in the directory you run gpcam from.
+
+# SQLite database, or a postgres:// URL. A relative name is in the directory you run gpcam from.
+# database = "~/.config/gpcam/gpcam.db"
+
+# Video directory, used by upload when no files are given. Includes subdirectories.
+# videoDir = "~/Movies/GoPro"
+
+# Another web interface to use instead of the bundled one
+# staticPath = "/path/to/static"
+
+# How many chunks to upload at once, and the size of each in bytes (at least 5242880)
+# upload.concurrency = 3
+# upload.chunkSize = 6291456
+
+# How many downloads to run at once
+# download.concurrency = 11
+
+# An earlier local backup, for download, backuplocal and backuplocalall to take original files from
+# instead of downloading them. Each video must be in a directory named after its GoPro id.
+# referenceDir = "/path/to/originals"
+
+# GoPro API client credentials, needed to authenticate. This project doesn't provide any.
+# Keep them out of version control.
+# clientId = ""
+# clientSecret = ""
