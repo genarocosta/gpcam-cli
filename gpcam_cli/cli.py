@@ -278,7 +278,10 @@ def _cleanup(app):
     for m in app.api.not_ready():
         if m.ready_to_view in ("registered", "uploading", "failure"):
             print(f"Removing {m.id} ({m.ready_to_view})")
-            if errors := app.api.delete(m.id):
+            errors = app.api.delete(m.id)
+            if errors and all(e.get("reason") == "not_found" for e in errors):
+                print(" already removed")  # GoPro's list takes a while to notice
+            elif errors:
                 print(f" error: {errors}")
 
 

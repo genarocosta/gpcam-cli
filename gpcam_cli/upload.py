@@ -143,7 +143,7 @@ def _skip_in_cloud(app, groups):
 
     def name(m):
         # Listings don't include names.
-        found = m.filename or names.get(m.id) or _ask(lambda: app.api.medium(m.id)).get("filename")
+        found = m.filename or names.get(m.id) or (_find(app, m.id) or {}).get("filename")
         return (found or "").upper()
 
     by_name = defaultdict(list)
@@ -153,6 +153,8 @@ def _skip_in_cloud(app, groups):
     def check(group):
         size = _size([group])
         for m in by_name[group[0].name.upper()]:
+            if _find(app, m.id) is None:
+                continue
             if m.file_size == size:
                 return f"already in the cloud as {m.id}"
             if _is_abandoned(app, m):
@@ -177,6 +179,16 @@ def _cloud_size(app, mid):
     found = extract_media(mid, app.api.retrieve(mid))
     sources = [x for x in found if "-var-source" in x[0]] or [x for x in found if "-files-" in x[0]]
     return sum(api.content_length(head) for _, head, _ in sources)
+
+
+def _find(app, mid):
+    """The record of a medium, or None if it was deleted.  Listings take a while to notice."""
+    try:
+        return _ask(lambda: app.api.medium(mid))
+    except api.APIError as e:
+        if e.code == 404:
+            return None
+        raise
 
 
 def _is_abandoned(app, m):

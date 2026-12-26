@@ -84,7 +84,8 @@ class FakeGoPro(BaseHTTPRequestHandler):
                     return self.reply(body, status)
         if route == ("DELETE", "media"):
             s.deleted += q["ids"]
-            return self.reply({"_embedded": {"errors": []}})
+            return self.reply({"_embedded": {"errors": [
+                {"reason": "not_found", "code": 5022, "id": i} for i in q["ids"] if i in s.stale]}})
         if route == ("POST", "media"):
             return self.reply({"id": "new1"})
         if route == ("POST", "derivatives"):
@@ -101,7 +102,8 @@ class FakeGoPro(BaseHTTPRequestHandler):
         if self.command == "PUT":
             return self.reply(b"")
         if parts[0] == "media" and len(parts) == 2:
-            return self.reply(next(m for m in s.media if m["id"] == parts[1]))
+            found = [m for m in s.media + s.not_ready if m["id"] == parts[1] not in s.stale]
+            return self.reply(found[0]) if found else self.reply(b"", 404)
         if parts[-1] == "download":
             return self.reply(s.downloads[parts[1]])
         if parts[-1] == "moments":
@@ -173,6 +175,7 @@ class EndToEnd(unittest.TestCase):
         self.gopro = s = self.serve(ThreadingHTTPServer(("127.0.0.1", 0), FakeGoPro))
         s.requests, s.uploaded, s.failures, s.deleted, s.not_ready = [], {}, [], [], []
         s.problems = []  # (method, path, [(status, body) of each answer; status 0 is normal])
+        s.stale = []  # deleted, but still listed
         s.tokens = 0
         base = f"http://127.0.0.1:{s.server_port}"
         for p in (mock.patch.object(api, "API", base),
@@ -415,6 +418,14 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(upload.create_uploads(self.app, ["up"]), [])
         self.assertEqual(self.db.list_queued_files(), ["up/GOPR0001.JPG"])
         self.db.clear_uploads()
+        # Deleted ones don't count either, though they're still listed, with or without a name.
+        self.gopro.stale = ["old", "gone"]
+        self.gopro.not_ready[-1]["ready_to_view"] = "uploading"
+        self.gopro.media = [medium("gone", "Photo", None, ready_to_view="uploading")]
+        self.assertEqual(upload.create_uploads(self.app, ["up"]), [])
+        self.assertEqual(self.db.list_queued_files(), ["up/GOPR0001.JPG"])
+        self.db.clear_uploads()
+        self.gopro.stale, self.gopro.media = [], []
         # Another device may be uploading it, unless it's been long.
         now = iso_time(datetime.now(timezone.utc))
         for created, queued in ((now, []), ("2021-11-27T00:00:00Z", ["up/GOPR0001.JPG"])):
@@ -586,7 +597,9 @@ class EndToEnd(unittest.TestCase):
             self.gopro.not_ready = [medium("bad1", "Video", None, ready_to_view="failure"),
                                     medium("busy1", "Video", None, ready_to_view="transcoding")]
             self.assertEqual(run("cleanup"), "Removing bad1 (failure)\n")
-            self.assertEqual(self.gopro.deleted, ["bad1"])
+            self.gopro.stale = ["bad1"]
+            self.assertEqual(run("cleanup"), "Removing bad1 (failure)\n already removed\n")
+            self.assertEqual(self.gopro.deleted, ["bad1"] * 2)
             self.gopro.not_ready.pop()
             self.assertEqual(run("wait"), "Failure:\n  bad1 - \n")
             run("reprocess", "vid1")
