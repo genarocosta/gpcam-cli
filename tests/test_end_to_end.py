@@ -483,10 +483,11 @@ class EndToEnd(unittest.TestCase):
             return medium(mid, "Video", name, file_size=size, ready_to_view=state)
 
         self.gopro.media = [
-            cloud("same", "GH010001.MP4", 4), cloud("other", "GH010002.MP4", 99),
+            cloud("reused", "GH010001.MP4", 99), cloud("same", "GH010001.MP4", 4), cloud("other", "GH010002.MP4", 99),
             cloud("parts", "GH010003.MP4", 1), cloud("busy", "GH010004.MP4", None, "transcoding"),
             cloud("failed", "GH010005.MP4", 4, "failure")]
         self.gopro.downloads |= {
+            "reused": download("GH010001.MP4", variations=[("source", None, "v1")]),
             "other": download("GH010002.MP4", variations=[("source", None, "v1")]),
             "parts": download("GH010003.MP4", files=["low"], variations=[
                 ("source", 1, "v1"), ("source", 2, "v2"), ("concat", None, "low")])}
@@ -496,8 +497,13 @@ class EndToEnd(unittest.TestCase):
         self.write("in/GH020003.MP4", b"part TWO")
         full = api.Medium.from_json
         with mock.patch.object(api.Medium, "from_json",
-                               lambda j: full(j | {"filename": None})):
+                               lambda j: full(j | {"filename": None})), \
+                mock.patch.object(self.app.log, "info") as info:
             got = self.dry_run("in")
+        # A name used twice is only worth a mention when there's something to upload.
+        said = [c.args[0] for c in info.call_args_list if "same name" in c.args[0]]
+        self.assertEqual(len(said), 1)
+        self.assertIn("in/GH010002.MP4 isn't in the cloud yet: other has", said[0])
         self.assertEqual(got[0], "Skipping in/GH010001.MP4: already in the cloud as same")
         self.assertEqual(got[1], "Skipping in/GH010003.MP4 + in/GH020003.MP4: "
                                  "already in the cloud as parts")

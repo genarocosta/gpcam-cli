@@ -152,7 +152,9 @@ def _skip_in_cloud(app, groups):
 
     def check(group):
         size = _size([group])
-        for m in by_name[group[0].name.upper()]:
+        others = []
+        # Cameras reuse names, so look at the likeliest first.
+        for m in sorted(by_name[group[0].name.upper()], key=lambda m: m.file_size != size):
             if _find(app, m.id) is None:
                 continue
             if m.file_size == size:
@@ -166,7 +168,10 @@ def _skip_in_cloud(app, groups):
                         "try again when it's done")
             if _ask(lambda: _cloud_size(app, m.id)) == size:
                 return f"already in the cloud as {m.id}"
-            app.log.info(f"{group[0].path} has the same name as {m.id}, but a different size")
+            others.append(m.id)
+        if others:
+            app.log.info(f"{group[0].path} isn't in the cloud yet: {', '.join(others)} has the same "
+                         "name, but is another recording or only a part of it")
         return None
 
     reasons = pooled(app.opts.download_concurrency, check, groups)
